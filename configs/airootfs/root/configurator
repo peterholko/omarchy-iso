@@ -554,6 +554,7 @@ computer_for_form() {
     omarchy_prompt_computer_for && status=0 || status=$?
     ((status == 0)) && break
 
+    # shellcheck disable=SC2154 # set by setup-form.sh, which comes from Omarchy
     if ((status == OMARCHY_FORM_BACK)); then
       language_form
       $defer_provisioning && return 0
@@ -572,6 +573,7 @@ computer_for_form() {
   # Asked again from the summary, a later answer replaces the earlier one.
   profile="default"
   child_install=false
+  # shellcheck disable=SC2154 # set by omarchy_prompt_computer_for in setup-form.sh
   case $computer_for in
     child)
       profile="child"
@@ -581,7 +583,7 @@ computer_for_form() {
       defer_provisioning=true
       ;;
   esac
-  if ! $child_install; then
+  if ! ${child_install:-false}; then
     parent_password=""
     parent_password_hash=""
   fi
@@ -701,7 +703,7 @@ user_form() {
   fi
   omarchy_prompt_username || return $?
 
-  if $child_install; then
+  if ${child_install:-false}; then
     # A child install: the kid password logs in, unlocks, and opens the disk;
     # the parent password is root's, what sudo and system prompts ask for, and
     # opens the disk too so a parent can always get in.
@@ -757,7 +759,7 @@ user_step() {
       printf '%s\t%s\n' "$(t summary.username)" "$username"
       # A child install masks both passwords at a fixed width: one asterisk
       # per character would put both lengths on the screen.
-      if $child_install; then
+      if ${child_install:-false}; then
         printf '%s\t%s\n' "$(t summary.kidPassword)" "********"
         printf '%s\t%s\n' "$(t summary.parentPassword)" "********"
       else
@@ -1043,7 +1045,7 @@ _EOF_
   # grants it sudo explicitly in the chroot), and the parent passphrase rides
   # along so the orchestrator can add it as a second LUKS key.
   local root_hash_escaped="$password_hash_escaped" sudo_flag="true" parent_encryption_line=""
-  if $child_install; then
+  if ${child_install:-false}; then
     root_hash_escaped=$(echo -n "$parent_password_hash" | jq -Rsa)
     sudo_flag="false"
     parent_encryption_line="    \"parent_encryption_password\": $(echo -n "$parent_password" | jq -Rsa),"
@@ -1272,7 +1274,7 @@ write_free_space_config() {
         "input_xkb_layout": "${keyboard_xkb_layout:-}",
         "language": "$language",
         "mode": "protected",
-        "profile": "$profile",
+        "profile": "${profile:-default}",
         "target_mount": "/mnt",
         "boot": {
             "esp_mount": "/boot",
@@ -1532,11 +1534,11 @@ select_installation() {
 
 # STEP 0: WHO IS THIS COMPUTER FOR ("Another owner" jumps to disk selection)
 
-defer_provisioning=false
 profile="default"
 child_install=false
 parent_password=""
 parent_password_hash=""
+defer_provisioning=false
 install_target="full_disk"
 only_disk=false
 oem_install=false
@@ -1573,9 +1575,9 @@ if [[ -z $resume_stage ]]; then
       greeter
     done
     language_form
-    $defer_provisioning || computer_for_form
   fi
 
+  $defer_provisioning || computer_for_form
   $defer_provisioning || keyboard_form
 fi
 
@@ -1686,7 +1688,7 @@ cat <<-_EOF_ >user_configuration.json
         "input_xkb_layout": "${keyboard_xkb_layout:-}",
         "language": "$language",
         "mode": "full_disk",
-        "profile": "$profile",
+        "profile": "${profile:-default}",
         "defer_provisioning": $defer_provisioning,
         "target_mount": "/mnt",
         "boot": {

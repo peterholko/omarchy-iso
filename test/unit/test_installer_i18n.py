@@ -447,7 +447,8 @@ class KmsconLanguageTest(unittest.TestCase):
 
     def test_declining_the_summary_starts_over_from_the_language(self):
         # The summary lists the language, so "No, change it" has to offer it
-        # again, ahead of the keyboard and the account. user_step as the
+        # again, then who the computer is for, ahead of the keyboard and the
+        # account. user_step as the
         # configurator defines it, with each screen stubbed to record its turn
         # and gum declining the summary once.
         configurator = (ROOT / "configs/airootfs/root/configurator").read_text()
@@ -467,13 +468,15 @@ class KmsconLanguageTest(unittest.TestCase):
                 language=en keyboard=us keyboard_label="" timezone=UTC username=dhh password=secret
                 defer_provisioning=false OMARCHY_FORM_BACK=1
                 t() {{ :; }}; language_label() {{ :; }}; abort() {{ exit 9; }}
-                language_form() {{ echo language; }}; keyboard_form() {{ echo keyboard; }}; user_form() {{ echo account; }}
+                language_form() {{ echo language; }}; computer_for_form() {{ echo computer-for; }}
+                keyboard_form() {{ echo keyboard; }}; user_form() {{ echo account; }}
                 {user_step}
                 user_step
             """
             result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.split(), ["account", "summary", "language", "keyboard", "account", "summary"])
+        self.assertEqual(result.stdout.split(),
+                         ["account", "summary", "language", "computer-for", "keyboard", "account", "summary"])
 
     def test_only_the_language_screen_picks_the_language(self):
         # The language goes to the installed system, so nothing after the

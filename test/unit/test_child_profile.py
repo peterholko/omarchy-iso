@@ -134,6 +134,15 @@ class ProfileHandoffTest(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--profile", "child"])
         self.assertIn("--install-user", cmd)
 
+    def test_default_finalizer_names_no_profile(self):
+        # A runtime from before kids mode knows no --profile.
+        ctx = types.SimpleNamespace(profile="default", defer_provisioning=False, username="me", target=Path("/mnt"))
+        with mock.patch.object(phases_impl, "_run_target_setup_command") as run, \
+                mock.patch.object(phases_impl, "_mask_mkinitcpio_pacman_hooks"), \
+                mock.patch.object(phases_impl, "_unmask_mkinitcpio_pacman_hooks"):
+            phases_impl.run_system_finalizer(ctx)
+        self.assertNotIn("--profile", run.call_args.args[1])
+
     def test_deferred_finalizer_still_passes_the_profile(self):
         ctx = types.SimpleNamespace(profile="child", defer_provisioning=True, username="", target=Path("/mnt"))
         with mock.patch.object(phases_impl, "_run_target_setup_command") as run, \

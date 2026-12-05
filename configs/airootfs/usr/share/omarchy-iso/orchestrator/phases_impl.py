@@ -3265,7 +3265,7 @@ def _write_key_file(ctx: InstallContext, name: str, passphrase: str) -> Path:
 
 
 def add_parent_disk_key(ctx: InstallContext) -> None:
-    if ctx.profile != "child" or ctx.defer_provisioning:
+    if getattr(ctx, "profile", "default") != "child" or ctx.defer_provisioning:
         return
     # The kid's slot may still be enrolling in the background; it must exist
     # before it can open the add, and only one writer may touch the header.
@@ -3905,7 +3905,7 @@ def _run_target_setup_command(ctx: InstallContext, cmd: list[str], *, user: str 
         "OMARCHY_PATH=/usr/share/omarchy",
         "OMARCHY_INSTALL=/usr/share/omarchy/install",
         f"OMARCHY_INSTALL_USER={ctx.username}",
-        f"OMARCHY_INSTALL_PROFILE={ctx.profile}",
+        f"OMARCHY_INSTALL_PROFILE={getattr(ctx, 'profile', 'default')}",
         f"OMARCHY_START_TIME={omarchy_start_time}",
         f"OMARCHY_START_EPOCH={omarchy_start_epoch}",
         f"OMARCHY_MIRROR={mirror_channel}",
@@ -3971,7 +3971,10 @@ def run_system_finalizer(ctx: InstallContext) -> None:
         cmd = ["/usr/bin/omarchy-apply-system", "--defer-provisioning", "--first-install"]
     else:
         cmd = ["/usr/bin/omarchy-apply-system", "--install-user", ctx.username, "--first-install"]
-    cmd += ["--profile", ctx.profile]
+    # Only a child install names its profile, so an image whose runtime
+    # predates kids mode (no --profile) still installs the default one.
+    if getattr(ctx, "profile", "default") != "default":
+        cmd += ["--profile", ctx.profile]
 
     # When the target carries an older aarch64 runtime that cannot skip its own
     # keyring rebuild via OMARCHY_KEYRING_MANAGED_BY_ISO=1, stop any tmpfs unit

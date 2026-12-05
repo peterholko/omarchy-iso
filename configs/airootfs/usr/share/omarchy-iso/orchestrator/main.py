@@ -76,7 +76,7 @@ def build_phases(ctx: InstallContext):
         # Child installs only: the parent password becomes a second LUKS key.
         # After validate_boot, which joins the deferred Argon2id enrollment of
         # the kid's slot, so the two never write the header at once.
-        *([("Adding the parent disk key", add_parent_disk_key)] if ctx.profile == "child" and not ctx.defer_provisioning else []),
+        *([("Adding the parent disk key", add_parent_disk_key)] if getattr(ctx, "profile", "default") == "child" and not ctx.defer_provisioning else []),
         ("Creating factory snapshot",  create_factory_snapshot),
     ]
 
