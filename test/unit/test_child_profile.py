@@ -134,6 +134,15 @@ class ProfileHandoffTest(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--profile", "child"])
         self.assertIn("--install-user", cmd)
 
+    def test_default_finalizer_names_no_profile(self):
+        # A runtime from before kids mode knows no --profile.
+        ctx = types.SimpleNamespace(profile="default", defer_provisioning=False, username="me", target=Path("/mnt"))
+        with mock.patch.object(phases_impl, "_run_target_setup_command") as run, \
+                mock.patch.object(phases_impl, "_mask_mkinitcpio_pacman_hooks"), \
+                mock.patch.object(phases_impl, "_unmask_mkinitcpio_pacman_hooks"):
+            phases_impl.run_system_finalizer(ctx)
+        self.assertNotIn("--profile", run.call_args.args[1])
+
     def test_deferred_finalizer_still_passes_the_profile(self):
         ctx = types.SimpleNamespace(profile="child", defer_provisioning=True, username="", target=Path("/mnt"))
         with mock.patch.object(phases_impl, "_run_target_setup_command") as run, \
@@ -151,8 +160,8 @@ class ParentDiskKeyTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state_dir = Path(self.tmp.name)
 
-    def ctx(self, profile="child", encrypted=True, parent="parent-pass", kid="kid-pass", deferred=False):
-        storage = {"luks_uuid": "1111-2222"} if encrypted else {}
+    def ctx(self, profile="child", parent="parent-pass", kid="kid-pass", deferred=False):
+        storage = {"luks_uuid": "1111-2222"}
         creds = {"users": [{"username": "kid"}]}
         if kid:
             creds["encryption_password"] = kid
@@ -161,7 +170,6 @@ class ParentDiskKeyTest(unittest.TestCase):
         return types.SimpleNamespace(
             profile=profile,
             defer_provisioning=deferred,
-            encrypt=encrypted,
             user_credentials=creds,
             user_configuration={"disk_config": {"config_type": "pre_mounted_config"}},
             omarchy_install={"mode": "protected", "storage": storage},
@@ -176,28 +184,49 @@ class ParentDiskKeyTest(unittest.TestCase):
             rc = test_passphrase_rc if "--test-passphrase" in cmd else 0
             return CompletedProcess(cmd, rc)
 
-        with mock.patch.object(phases_impl.subprocess, "run", side_effect=fake_run):
+        def fake_join(ctx):
+            calls.append(["join"])
+
+        with mock.patch.object(phases_impl.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(phases_impl, "_join_luks_keyslot_enroll", side_effect=fake_join):
             phases_impl.add_parent_disk_key(ctx)
         return calls
 
     def test_adds_the_parent_key_with_the_kid_passphrase_unlocking(self):
         calls = self.run_phase(self.ctx())
-        add = [c for c in calls if c[:2] == ["cryptsetup", "luksAddKey"]]
+        add = [c for c in calls if "luksAddKey" in c]
         self.assertEqual(len(add), 1)
-        self.assertEqual(add[0][2:4], ["--key-file", str(self.state_dir / "luks-kid-key")])
-        self.assertEqual(add[0][4], "/dev/disk/by-uuid/1111-2222")
-        self.assertEqual(add[0][5], str(self.state_dir / "luks-parent-key"))
+        cmd = add[0]
+        self.assertEqual(cmd[cmd.index("--key-file") + 1], str(self.state_dir / "luks-kid-key"))
+        self.assertEqual(cmd[-2:], ["/dev/disk/by-uuid/1111-2222", str(self.state_dir / "luks-parent-key")])
+        self.assertEqual(cmd[cmd.index("--pbkdf") + 1], "argon2id", "the parent slot takes the kid slot's KDF")
         self.assertFalse((self.state_dir / "luks-kid-key").exists(), "key files are removed afterwards")
         self.assertFalse((self.state_dir / "luks-parent-key").exists(), "key files are removed afterwards")
 
+    def test_waits_for_the_deferred_kid_slot_before_touching_the_header(self):
+        calls = self.run_phase(self.ctx())
+        self.assertEqual(calls[0], ["join"], "the background Argon2id enrollment finishes first")
+
     def test_is_idempotent_when_the_parent_key_already_unlocks(self):
         calls = self.run_phase(self.ctx(), test_passphrase_rc=0)
-        self.assertFalse(any(c[:2] == ["cryptsetup", "luksAddKey"] for c in calls))
+        self.assertFalse(any("luksAddKey" in c for c in calls))
 
-    def test_does_nothing_outside_child_or_encrypted_installs(self):
+    def test_does_nothing_outside_child_installs(self):
         self.assertEqual(self.run_phase(self.ctx(profile="default")), [])
-        self.assertEqual(self.run_phase(self.ctx(encrypted=False)), [])
         self.assertEqual(self.run_phase(self.ctx(deferred=True)), [])
+
+    def test_runs_after_boot_validation_joins_the_enrollment(self):
+        from orchestrator import main
+        ctx = types.SimpleNamespace(profile="child", defer_provisioning=False,
+                                    authorized_keys_path=None, tailscale_authkey_path=None)
+        with mock.patch.object(phases_impl, "needs_provisioning_staging", return_value=False), \
+                mock.patch.object(phases_impl, "oem_scripts", return_value=[]):
+            names = [name for name, _ in main.build_phases(ctx)]
+        self.assertEqual(names.index("Adding the parent disk key"), names.index("Validating boot setup") + 1)
+        ctx.profile = "default"
+        with mock.patch.object(phases_impl, "needs_provisioning_staging", return_value=False), \
+                mock.patch.object(phases_impl, "oem_scripts", return_value=[]):
+            self.assertNotIn("Adding the parent disk key", [name for name, _ in main.build_phases(ctx)])
 
     def test_refuses_without_both_passphrases(self):
         with self.assertRaises(RuntimeError):

@@ -18,7 +18,7 @@ The canonical call sequence (mirrored from archinstall.scripts.guided.py) is:
         if disk_config.config_type != DiskLayoutType.Pre_mount:
             inst.mount_ordered_layout()
         sanity_check(inst)
-        inst.generate_key_files()                     # encrypted only
+        inst.generate_key_files()
         inst.set_mirrors(handler, mirror_config, on_target=False)
         inst.minimal_installation(...)                # base + linux pacstrap
                                                       # (we unpack the root image
@@ -42,11 +42,13 @@ from the start.
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterable, Iterator
 
 # Imports are top-level so a missing/incompatible archinstall surfaces at
 # orchestrator startup, not deep inside a phase.
@@ -58,10 +60,11 @@ from archinstall.lib.hardware import SysInfo
 from archinstall.lib.installer import Installer
 from archinstall.lib.mirror.mirror_handler import MirrorListHandler
 from archinstall.lib.models import Bootloader
-from archinstall.lib.models.device import DiskLayoutType, EncryptionType
+from archinstall.lib.models.device import DiskLayoutType
 from archinstall.lib.pacman.config import PacmanConfig
 from archinstall.lib.models.users import User
 
+from . import disk_udev
 from .command import capture
 from .ui import info
 
@@ -102,6 +105,7 @@ check_archinstall_version()
 
 from . import luks_tuning  # noqa: E402 - patches archinstall only after the check
 luks_tuning.apply()
+defer_argon2_keyslot = luks_tuning.defer_argon2_keyslot
 
 
 def load_arch_config(config_path: Path, creds_path: Path) -> ArchConfigHandler:
@@ -122,9 +126,42 @@ def load_arch_config(config_path: Path, creds_path: Path) -> ArchConfigHandler:
         "--creds", str(creds_path),
     ]
     try:
-        return ArchConfigHandler()
+        handler = ArchConfigHandler()
     finally:
         sys.argv = saved_argv
+    _verify_disk_modifications_loaded(config_path, handler.config)
+    return handler
+
+
+def _verify_disk_modifications_loaded(config_path: Path, arch_config: ArchConfig) -> None:
+    """Refuse to proceed if archinstall silently dropped a configured disk.
+
+    archinstall's DiskLayoutConfiguration.parse_arg skips any device_modification
+    whose device path is absent from DeviceHandler's map without raising, so
+    FilesystemHandler later logs "No modifications required" and the install
+    spills into the live ISO's root.
+    """
+    raw = json.loads(config_path.read_text())
+    expected = [
+        mod["device"]
+        for mod in (raw.get("disk_config") or {}).get("device_modifications") or []
+        if isinstance(mod, dict) and mod.get("device")
+    ]
+    if not expected:
+        return
+    disk_config = getattr(arch_config, "disk_config", None)
+    parsed = getattr(disk_config, "device_modifications", None) or []
+    parsed_paths = {
+        str(mod.device.device_info.path)
+        for mod in parsed
+        if getattr(getattr(mod, "device", None), "device_info", None)
+        and getattr(mod.device.device_info, "path", None)
+    }
+    missing = [dev for dev in expected if dev not in parsed_paths]
+    if missing:
+        raise RuntimeError(
+            f"archinstall dropped configured install device(s): {', '.join(missing)}"
+        )
 
 
 def make_mirror_handler(offline: bool = True) -> MirrorListHandler:
@@ -133,6 +170,30 @@ def make_mirror_handler(offline: bool = True) -> MirrorListHandler:
 
 # How long a committed partition table may take to show up as device nodes.
 PARTITION_NODES_TIMEOUT = 10.0
+
+# Re-exports / delegates to orchestrator.disk_udev (kept here so existing tests
+# patching module attributes continue to intercept the watchdog cleanly).
+_SETTLE_NUDGE_DELAYS = disk_udev.SETTLE_NUDGE_DELAYS
+_SYS_BLOCK = disk_udev.SYS_BLOCK
+_whole_disk_block_device = disk_udev.whole_disk_block_device
+
+
+def _nudge_if_disk_unlocked(disk_path: str, done: threading.Event | None = None) -> bool:
+    return disk_udev.nudge_if_disk_unlocked(
+        disk_path,
+        done,
+        whole_disk_fn=_whole_disk_block_device,
+        sys_block=_SYS_BLOCK,
+    )
+
+
+def _settle_disk(disk_path: str | None, settle_fn: Callable[[], object]):
+    return disk_udev.settle_disk(
+        disk_path,
+        settle_fn,
+        delays=_SETTLE_NUDGE_DELAYS,
+        nudge_fn=_nudge_if_disk_unlocked,
+    )
 
 
 @contextmanager
@@ -149,9 +210,10 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     to skip). On a virtual disk that is instant; on a 1 TB laptop SSD behind
     dm-crypt it takes seconds, and much longer on a DRAM-less drive. When a
     root image is about to be written over that filesystem the TRIM only
-    delays the install: the image lands two seconds later, the installed
-    system keeps fstrim.timer enabled, and btrfs discards freed space on its
-    own. Nothing else about the step changes.
+    delays the install: the image lands two seconds later, and the
+    orchestrator stages a one-time first-boot trim for the filesystem's free
+    space (phases_impl.stage_first_boot_trim). Nothing else about the step
+    changes.
 
     archinstall's partition() runs wipefs on each new partition the moment
     parted's commit returns. parted closing the disk after writing the table
@@ -181,7 +243,7 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
     instance_patches: list[str] = []
     luks_originals: dict[str, object] = {}
     commit_original = None
-    settle = {"calls": 0, "seconds": 0.0}
+    settle = {"calls": 0, "seconds": 0.0, "durations": []}
     settle_originals: dict[object, object] = {}
 
     def timed(original, label):
@@ -216,14 +278,17 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
             try:
                 return original(*args, **kwargs)
             finally:
+                elapsed = time.monotonic() - started
                 settle["calls"] += 1
-                settle["seconds"] += time.monotonic() - started
+                settle["seconds"] += elapsed
+                settle["durations"].append(elapsed)
         return wrapper
 
     def commit_wrapper(original):
         def wrapper(disk, *args, **kwargs):
             result = original(disk, *args, **kwargs)
-            dh_module.udev_sync()
+            disk_path = getattr(getattr(disk, "device", None), "path", None)
+            _settle_disk(disk_path, dh_module.udev_sync)
             nodes = [Path(partition.path) for partition in disk.partitions]
             deadline = time.monotonic() + PARTITION_NODES_TIMEOUT
             while missing := [str(node) for node in nodes if not node.exists()]:
@@ -272,29 +337,28 @@ def _filesystem_step_tweaks(throwaway_root_fs: bool) -> Iterator[None]:
         for module, function in settle_originals.items():
             module.udev_sync = function
         if settle["seconds"] >= 0.05:
-            info(f"[step] FS.udevadm settle ({settle['calls']} calls): {settle['seconds']:.6f}s")
+            per_call = ", ".join(f"{d:.3f}s" for d in settle["durations"])
+            info(f"[step] FS.udevadm settle ({settle['calls']} calls: {per_call}): {settle['seconds']:.6f}s")
 
 
-def _write_locale_conf_for_prebuilt(installer, locale_config) -> None:
-    """Write /etc/locale.conf when archinstall's set_locale declined to.
+def _write_locale_conf_for_prebuilt(installer, locale_config) -> bool:
+    """Write /etc/locale.conf when the root image already compiled this locale.
 
-    set_locale finds the chosen locale by matching a *commented* line in
-    /etc/locale.gen (`re.compile(rf'#{lang}(\\.{encoding})?{modifier} {encoding}')`),
+    archinstall's set_locale finds the chosen locale by matching a *commented*
+    line in /etc/locale.gen (`re.compile(rf'#{lang}(\\.{encoding})?{modifier} {encoding}')`),
     uncomments it, runs locale-gen, and only then writes locale.conf. The
     root image ships en_US.UTF-8 already uncommented and already compiled
     (build-root-image.sh does that to save 0.77 s of locale-gen at install), so
-    the match fails, set_locale logs "Invalid locale" and returns False, and
-    locale.conf is never written. The installed system then falls back to
-    systemd's LANG=C.UTF-8 instead of the locale it just generated.
+    calling set_locale first logs "ERROR - Invalid locale" and returns False.
 
-    So: if the locale is present and *enabled* in locale.gen, the image already
-    did set_locale's work and only the last line is missing. Anything else is a
-    genuine failure and is left alone for the caller's error to stand.
+    Check locale.gen first: if the locale is already enabled there, write
+    /etc/locale.conf directly and skip set_locale. Anything else falls through
+    to archinstall's set_locale to uncomment and compile it.
     """
     target = Path(installer.target)
     locale_gen = target / "etc" / "locale.gen"
     if not locale_gen.is_file():
-        return
+        return False
     lang, encoding = locale_config.sys_lang, locale_config.sys_enc
     # sys_lang may or may not already carry the encoding ("en_US" vs
     # "en_US.UTF-8"); accept the entry either way, as set_locale's regex does.
@@ -305,9 +369,10 @@ def _write_locale_conf_for_prebuilt(installer, locale_config) -> None:
         None,
     )
     if not enabled:
-        return
+        return False
     (target / "etc" / "locale.conf").write_text(f"LANG={enabled}\n")
     info(f"› locale {enabled} is already compiled into the image; wrote locale.conf directly")
+    return True
 
 
 def perform_filesystem_operations(arch_config: ArchConfig, throwaway_root_fs: bool = False) -> None:
@@ -342,7 +407,11 @@ def perform_filesystem_operations(arch_config: ArchConfig, throwaway_root_fs: bo
     attempts = 3
     with _filesystem_step_tweaks(throwaway_root_fs):
         for attempt in range(1, attempts + 1):
+            t0 = time.monotonic()
             udev_sync()
+            elapsed = time.monotonic() - t0
+            if elapsed >= 0.05:
+                info(f"[step] FS.pre_attempt_udev_sync: {elapsed:.6f}s")
             try:
                 handler.perform_filesystem_operations(**fs_kwargs)
                 return
@@ -367,7 +436,20 @@ class OmarchyInstaller(Installer):
 
     def __exit__(self, exc_type, exc_value, traceback):
         if exc_type is None:
-            return super().__exit__(exc_type, exc_value, traceback)
+            started = time.monotonic()
+            # archinstall's Installer.__exit__ calls os.sync() after
+            # post_install_check(). The target stays mounted for Phases 4-6 and
+            # is synced on final unmount, so flushing every dirty page mid-install
+            # stalls the critical path (~80 ms on NVMe) for no safety gain.
+            saved_sync = os.sync
+            os.sync = lambda: None
+            try:
+                return super().__exit__(exc_type, exc_value, traceback)
+            finally:
+                os.sync = saved_sync
+                elapsed = time.monotonic() - started
+                if elapsed >= 0.05:
+                    info(f"[step] STEP.installer_exit (sync + post_install_check): {elapsed:.6f}s")
         sync_log = getattr(self, "sync_log_to_install_medium", None)
         if sync_log is not None:
             sync_log()
@@ -435,20 +517,44 @@ def open_installer(
         yield installer
 
 
+def target_missing_packages(target: Path, names: Iterable[str]) -> list[str]:
+    """The names nothing installed in the target satisfies, in the order
+    given: neither a package of that name nor one that provides it, as
+    pacman -T answers against the target's own database. A package list
+    names what a default set needs, and the image can carry a package that
+    provides it under another name (dotnet-runtime-bin for dotnet-runtime on
+    aarch64), which installing the name again only reports as up to date.
+
+    One pacman run for the whole list. A target with no local database has
+    nothing installed; pacman is not asked there, as it would create one."""
+    names = list(names)
+    dbpath = target / "var" / "lib" / "pacman"
+    if not names or not (dbpath / "local").is_dir():
+        return names
+    result = capture(["pacman", "-T", "--root", str(target), "--dbpath", str(dbpath), *names])
+    # 0 when every name is satisfied, 127 with the unsatisfied ones on stdout.
+    if result.returncode not in (0, 127):
+        raise RuntimeError(f"pacman -T could not read {dbpath}: {result.stderr.strip()}")
+    unsatisfied = set(result.stdout.splitlines())
+    return [name for name in names if name in unsatisfied]
+
+
 def target_has_package(target: Path, name: str) -> bool:
-    """Whether pacman's local db in the target records `name` as installed."""
+    """Whether a package in the target is `name` or provides it."""
+    return not target_missing_packages(target, [name])
+
+
+def target_package_names(target: Path) -> set[str]:
+    """The names of the packages installed in the target, and not what they
+    provide: for checking that the image carries the very packages this ISO
+    names (omarchy-dev provides omarchy, but a stable ISO's image must not
+    hold it). Each local database entry is name-pkgver-pkgrel, and neither
+    pkgver nor pkgrel may contain a hyphen, so the name is what is left of
+    the last two."""
     local_db = target / "var" / "lib" / "pacman" / "local"
-    for entry in local_db.glob(f"{name}-*"):
-        desc = entry / "desc"
-        if not desc.is_file():
-            continue
-        lines = desc.read_text(errors="ignore").splitlines()
-        try:
-            if lines[lines.index("%NAME%") + 1] == name:
-                return True
-        except (ValueError, IndexError):
-            continue
-    return False
+    if not local_db.is_dir():
+        return set()
+    return {entry.name.rsplit("-", 2)[0] for entry in local_db.iterdir() if (entry / "desc").is_file()}
 
 
 def install_base_delta(
@@ -501,11 +607,11 @@ def install_base_delta(
         pacman_conf.apply()
 
     with _time_step("DELTA.vconsole"):
-        if locale_config:
+        if locale_config and locale_config.kb_layout:
             installer.set_vconsole(locale_config)
 
     with _time_step("DELTA.package_delta"):
-        delta = [pkg for pkg in installer._base_packages if not target_has_package(installer.target, pkg)]
+        delta = target_missing_packages(installer.target, installer._base_packages)
         if delta:
             installer.pacman.strap(delta)
         installer._helper_flags["base-strapped"] = True
@@ -525,9 +631,10 @@ def install_base_delta(
 
     with _time_step("DELTA.locale_and_keyboard"):
         if locale_config:
-            if not installer.set_locale(locale_config):
-                _write_locale_conf_for_prebuilt(installer, locale_config)
-            installer.set_keyboard_language(locale_config.kb_layout)
+            if not _write_locale_conf_for_prebuilt(installer, locale_config):
+                installer.set_locale(locale_config)
+            if locale_config.kb_layout:
+                installer.set_keyboard_language(locale_config.kb_layout)
 
     installer._helper_flags["base"] = True
 
@@ -549,13 +656,6 @@ def setup_zram_swap(installer: Installer) -> None:
         installer.pacman.strap("zram-generator")
     installer.enable_service("systemd-zram-setup@zram0.service")
     installer._zram_enabled = True
-
-
-def is_encrypted(arch_config: ArchConfig) -> bool:
-    disk = arch_config.disk_config
-    if not disk or not disk.disk_encryption:
-        return False
-    return disk.disk_encryption.encryption_type != EncryptionType.NO_ENCRYPTION
 
 
 def is_pre_mount(arch_config: ArchConfig) -> bool:
@@ -635,7 +735,13 @@ def _method_accepts_users(method) -> bool:
     return _method_accepts(method, "users")
 
 
-def install_applications(installer: Installer, arch_config: ArchConfig) -> None:
+def install_applications(
+    installer: Installer,
+    arch_config: ArchConfig,
+    *,
+    before_strap: Callable[[], None] | None = None,
+    skip_packages: Iterable[str] = (),
+) -> None:
     """Install archinstall application selections such as PipeWire audio.
 
     The configurator still writes archinstall's audio_config. We own phase
@@ -650,20 +756,27 @@ def install_applications(installer: Installer, arch_config: ArchConfig) -> None:
     users = arch_config.auth_config.users if arch_config.auth_config else None
     handler = _application_handler()
     install_applications_method = handler.install_applications
+    skipped = set(skip_packages)
 
     # The application installers strap their package sets unconditionally.
     # The root image already carries those (PipeWire and friends) and the
     # offline mirror no longer does, and pacstrap --needed still has to
     # resolve every target before it can skip it. Strap only what the target
-    # lacks (the hardware-detected firmware), through the installer instance
-    # the handlers call into.
+    # lacks (the hardware-detected firmware), minus any packages deferred to
+    # Omarchy's own hardware setup, through the installer instance the handlers
+    # call into.
     original_strap = installer.add_additional_packages
 
     def strap_missing(packages: str | list[str]) -> None:
         if isinstance(packages, str):
             packages = [packages]
-        missing = [pkg for pkg in packages if not target_has_package(installer.target, pkg)]
+        wanted = [pkg for pkg in packages if pkg not in skipped]
+        if not wanted:
+            return
+        missing = target_missing_packages(installer.target, wanted)
         if missing:
+            if before_strap is not None:
+                before_strap()
             original_strap(missing)
 
     installer.add_additional_packages = strap_missing  # type: ignore[method-assign]
